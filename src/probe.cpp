@@ -14,7 +14,10 @@ double number(std::string_view s) {
 
 int main(int argc, char** argv) try {
     if (argc < 4 || argc % 2) throw std::invalid_argument("terrain-probe terrain.json NORTH EAST [NORTH EAST ...]");
-    dynamic_terrain::World world(dynamic_terrain::load_config(argv[1]));
+    dynamic_terrain::StreamOptions local;
+    local.offline = true;
+    local.cache.clear();
+    dynamic_terrain::World world(dynamic_terrain::load_config(argv[1]), local);
     std::cout << std::setprecision(15) << "north,east,x,y,dem_m,up_m,msl_m,normal_n,normal_e,normal_d\n";
     for (int i = 2; i < argc; i += 2) {
         const double n = number(argv[i]), e = number(argv[i+1]);

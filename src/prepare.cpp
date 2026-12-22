@@ -13,20 +13,6 @@ namespace fs = std::filesystem;
 using namespace dynamic_terrain;
 
 namespace {
-std::string expand(std::string pattern, Key k, int zoom) {
-    if (!pattern.starts_with("https://") && !pattern.starts_with("file://"))
-        throw std::invalid_argument("fetch requires HTTPS or file:// XYZ templates");
-    auto replace = [&](const char* marker, int value) {
-        auto i = pattern.find(marker);
-        if (i == std::string::npos) throw std::invalid_argument("missing XYZ placeholder");
-        pattern.replace(i, 3, std::to_string(value));
-    };
-    replace("{x}", k.x);
-    replace("{y}", k.y);
-    replace("{z}", zoom);
-    return pattern;
-}
-
 void save_config(const Config& cfg, const fs::path& dir) {
     // Whitelist the offline fields. Source URLs may contain private credentials.
     std::ofstream out;
@@ -69,13 +55,9 @@ int main(int argc, char** argv) try {
         const auto dest = detail::tile_path(output, k, output.zoom, dem);
         std::string url;
         if (fs::is_regular_file(src)) url = src.string();
-        else if (fetch) url = expand(dem ? source.elevation_url : source.imagery_url, k, source.zoom);
+        else if (fetch) url = detail::expand(dem ? source.elevation_url : source.imagery_url, k, source.zoom);
         else throw std::runtime_error("missing cached tile: " + src.string());
-        const bool png = dem || output.imagery_extension == "png";
-        requests.push_back({dem ? "DEM" : "IMG", url, dest, [png](const auto& data) {
-            return data.size() > 8 && (png ? data[0]==137 && data[1]=='P' && data[2]=='N' && data[3]=='G'
-                                           : data[0]==255 && data[1]==216 && data[2]==255);
-        }});
+        requests.push_back({dem ? "DEM" : "IMG", url, dest, dem ? detail::valid_dem : detail::valid_imagery});
     };
     for (int y=-radius-1; y<=radius+1; ++y) for (int x=-radius-1; x<=radius+1; ++x) {
         const Key k{center.x+x, center.y+y};
