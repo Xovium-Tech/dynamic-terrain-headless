@@ -24,12 +24,13 @@ void validate(const Config& cfg) {
         !std::isfinite(cfg.longitude) || std::abs(cfg.longitude) >= 180 ||
         !std::isfinite(cfg.altitude) || cfg.zoom < 1 || cfg.zoom > 22 ||
         cfg.radius < 0 || cfg.radius > 8 || cfg.cache.empty() ||
+        (cfg.imagery_zoom != 0 && (cfg.imagery_zoom < cfg.zoom || cfg.imagery_zoom > std::min(22, cfg.zoom+2))) ||
         (cfg.imagery_extension != "png" && cfg.imagery_extension != "jpg" && cfg.imagery_extension != "jpeg"))
         throw std::invalid_argument("invalid Dynamic Terrain origin, zoom, radius, cache or image format");
 }
 
 // Same persistent keys as Dynamic Terrain's TerrainCacheNamespace and the
-// compact XYZ cache. The URL is a source identifier only.
+// compact XYZ cache. Source URLs never appear in file names.
 std::string fingerprint(const std::string& input, bool padded) {
     std::uint64_t hash = 14695981039346656037ULL;
     for (unsigned char c : input) { hash ^= c; hash *= 1099511628211ULL; }
@@ -109,6 +110,16 @@ template<class T, int Capacity> struct Cache {
 };
 }
 
+bool detail::valid_dem(const std::vector<unsigned char>& bytes) {
+    if (bytes.empty()) return false;
+    auto* f = fmemopen(const_cast<unsigned char*>(bytes.data()), bytes.size(), "rb");
+    if (!f) return false;
+    Raster scratch;
+    const bool ok = decode(f, scratch);
+    std::fclose(f);
+    return ok;
+}
+
 Config load_config(const fs::path& path) {
     std::unique_ptr<json_object, decltype(&json_object_put)> root(json_object_from_file(path.c_str()), json_object_put);
     if (!root || !json_object_is_type(root.get(), json_type_object))
@@ -136,6 +147,8 @@ Config load_config(const fs::path& path) {
     Config cfg{number(origin, "latitude"), number(origin, "longitude"), number(origin, "altitude"),
                integer("zoom"), integer("radius"), string("cache"), string("elevation_url"),
                string("imagery_url"), string("imagery_extension", "jpg")};
+    json_object* zoom;
+    if (json_object_object_get_ex(root.get(), "imagery_zoom", &zoom)) cfg.imagery_zoom = integer("imagery_zoom");
     validate(cfg);
     cfg.cache = fs::absolute(path.parent_path() / cfg.cache).lexically_normal();
     return cfg;
@@ -161,15 +174,17 @@ Surface Grid::sample(double n, double e) const {
 
 struct World::Impl {
     Config cfg;
+    detail::TileStore store;
     int count;
     double lat, lon, east_scale, datum = 0;
     Cache<Raster, 24> rasters;
     Cache<Grid, 6> grids;
 
-    explicit Impl(Config c) : cfg(std::move(c)), count(1 << cfg.zoom), lat(cfg.latitude*rad),
-                             lon(cfg.longitude*rad), east_scale(earth*std::cos(lat)) {}
+    Impl(Config c, StreamOptions options) : cfg(std::move(c)), store(cfg, std::move(options)),
+        count(1 << cfg.zoom), lat(cfg.latitude*rad), lon(cfg.longitude*rad), east_scale(earth*std::cos(lat)) {}
 
     std::shared_ptr<Grid> build(Key k) {
+        store.require(k);
         auto out = std::make_shared<Grid>();
         out->key = k;
         for (int i = 0; i <= N; ++i) {
@@ -180,7 +195,13 @@ struct World::Impl {
         std::shared_ptr<const Raster> halo[3][3];
         for (int y = 0; y < 3; ++y) for (int x = 0; x < 3; ++x) {
             const Key at{(k.x + x-1 + count) % count, std::clamp(k.y + y-1, 0, count-1)};
-            halo[y][x] = rasters.get(at, [&] { return read_dem(detail::tile_path(cfg, at, cfg.zoom, true)); });
+            halo[y][x] = rasters.get(at, [&] {
+                try { return read_dem(store.path(at, cfg.zoom, true)); }
+                catch (const std::runtime_error&) {
+                    if (!store.repair(at)) throw;
+                    return read_dem(store.path(at, cfg.zoom, true));
+                }
+            });
         }
         // DEM samples live at pixel centres. Each corner therefore averages
         // four adjacent samples, including those from across a tile seam.
@@ -195,24 +216,47 @@ struct World::Impl {
     }
 };
 
-World::World(Config cfg) {
+World::World(Config cfg, StreamOptions options) {
     validate(cfg);
-    p = std::make_unique<Impl>(std::move(cfg));
+    p = std::make_unique<Impl>(std::move(cfg), std::move(options));
     p->datum = sample(0,0).height;
+    follow(0,0);
 }
 World::~World() = default;
 const Config& World::config() const { return p->cfg; }
 double World::datum() const { return p->datum; }
+bool World::follow(double n, double e) {
+    Key edge;
+    const auto k = detail::locate(p->lat + n/earth, p->lon + e/p->east_scale, p->count, &edge);
+    return p->store.follow(k, edge);
+}
+bool World::loading() const { return p->store.loading(); }
+double World::wait_seconds() const { return p->store.wait_seconds(); }
+World World::viewer() const {
+    StreamOptions local;
+    local.cache = p->store.cache();
+    local.offline = true;
+    return World(p->cfg, local);
+}
 
 Key World::key(double n, double e) const {
     return detail::locate(p->lat + n/earth, p->lon + e/p->east_scale, p->count);
 }
 
-Key detail::locate(double latitude, double longitude, int count) {
+Key detail::locate(double latitude, double longitude, int count, Key* near_edge) {
     if (!(std::abs(latitude) < latitude_limit*rad && std::abs(longitude) < pi))
         throw std::out_of_range("outside local Mercator world");
-    return {int((longitude+pi)/(2*pi)*count),
-            int((1-std::asinh(std::tan(latitude))/pi)*.5*count)};
+    const double x = (longitude+pi)/(2*pi)*count;
+    const double y = (1-std::asinh(std::tan(latitude))/pi)*.5*count;
+    if (near_edge) {
+        // Extend the detail footprint into a neighbour before crossing a seam.
+        auto neighbor = [count](double v) {
+            const double fraction = v - int(v);
+            return std::clamp(int(v) + (fraction < .25 ? -1 : fraction > .75 ? 1 : 0), 0, count-1);
+        };
+        *near_edge = {neighbor(x), neighbor(y)};
+    }
+    return {int(x), int(y)};
 }
 
 std::shared_ptr<const Grid> World::grid(Key k) {
@@ -228,7 +272,7 @@ Surface World::sample(double n, double e) {
 
 fs::path World::imagery(Key key, int zoom) const {
     if (zoom < 1 || zoom > 22) throw std::out_of_range("invalid imagery zoom");
-    auto path = detail::tile_path(p->cfg, key, zoom, false);
-    return fs::is_regular_file(path) ? path : fs::path{};
+    auto path = p->store.path(key, zoom, false);
+    return detail::image_available(path) ? path : fs::path{};
 }
 }
