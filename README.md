@@ -4,7 +4,7 @@ Dynamic Terrain Headless is a C++20 library for terrain queries in a simulator. 
 
 ## Build and sample elevations
 
-On Linux, install CMake 3.20 or later, a C++20 compiler, pkg-config, libpng and json-c. The tests require Python 3. The Ubuntu development packages are `libpng-dev` and `libjson-c-dev`.
+On Linux, install CMake 3.20 or later, a C++20 compiler, pkg-config, libpng and json-c. The tests require Python 3 and the standalone region preparation tool requires libcurl. The Ubuntu development packages are `libpng-dev`, `libjson-c-dev` and `libcurl4-openssl-dev`.
 
 ```bash
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
@@ -16,6 +16,23 @@ build/terrain-probe examples/terrain.json 0 0 50 0 1000 0
 ```
 
 The tests generate their own PNG files and run offline. The [example configuration](examples/terrain.json) uses the shared cache of an adjacent Xovium installation. Set `origin` and `cache` for your site. Relative paths resolve from the directory containing the JSON file. The repository excludes map data.
+
+## Prepare an offline map
+
+`terrain-prepare` copies a region around `origin` into a **new directory**. By default it uses only local elevation data. Add `--imagery` to include imagery at level `zoom`. If the cache is incomplete, `--fetch` downloads missing files using the templates in a trusted JSON configuration. The tool supports `https://` and local `file://` sources with `{z}`, `{x}` and `{y}` placeholders. Use providers that allow offline storage.
+
+```bash
+# Use an existing Xovium cache
+build/terrain-prepare examples/terrain.json build/area --imagery
+build/terrain-probe build/area/terrain.json 0 0 1000 0
+
+# Prepare a new area with a configured elevation provider
+build/terrain-prepare my-world.json build/another-area --fetch
+```
+
+Move the entire directory, including `terrain.json` and `tiles/`. The output configuration contains coordinates and local settings without provider URLs. The tool validates collision grids before writing the configuration. It opens the source cache read-only and requires the output directory to be outside that cache. If preparation stops early, the new directory contains partial data without a finished `terrain.json`.
+
+`radius` defines a square that is `2 × radius + 1` tiles wide. Elevation data needs one extra row or column on each side. With `radius = 2`, the region contains 7 × 7 elevation PNGs and optionally 5 × 5 images. Leave room around the entire route for the wings and landing gear. The flight runs offline.
 
 ## Use the library
 
@@ -44,3 +61,5 @@ auto grid = world.grid(world.key(50.0, 0.0));
 ## Compatibility and source credits
 
 The library reads Dynamic Terrain paths `elevation/terrarium_<id>/z/x/y.png` and `imagery/custom_<id>/z/x/y.jpg`, as well as the compact cache layout `<URL id>/z/x/y.ext`. Source IDs use FNV-1a. Without URLs, the directories are `elevation/terrarium` and `imagery/custom`. Supported imagery extensions are `jpg`, `jpeg` and `png`.
+
+`vendor/transport` contains a separate copy of `DownloadCache.cc`, `DownloadCache.hh` and `DownloadRetry.hh` from Xovium Tech's `gz-dynamic-terrain-plugin` at revision `c140f04b2684f89425b50359011fde7cfecfcd64`. See [LICENSE](LICENSE) for distribution terms. Only `terrain-prepare` compiles this transport code. Flight calculations run without libcurl, simulator plugins or a shared mutable collision database.
